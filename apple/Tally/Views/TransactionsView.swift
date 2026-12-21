@@ -45,43 +45,74 @@ struct TransactionsView: View {
 
     private var account: Account? { accounts.first { $0.id == accountID } }
 
-    /// The rows to display plus the ids to render dimmed (a linked partner that
-    /// the status filter / search hid, pulled back in for context).
-    private var linkedDisplay: (rows: [Transaction], context: Set<UUID>) {
+    /// Cached display rows + the ids to render dimmed (a linked partner that the
+    /// status filter / search hid, pulled back in for context). Derived by
+    /// `recomputeDisplay()` only when an input changes — never inside `body` or
+    /// per cell, since the derivation is O(n log n) over the whole ledger.
+    @State private var displayRows: [Transaction] = []
+    @State private var displayContextIDs: Set<UUID> = []
+    /// Guards the empty-state view from flashing before the first `recomputeDisplay()`.
+    @State private var didLoad = false
+
+    private var transactions: [Transaction] { displayRows }
+
+    /// The inputs that determine `displayRows`; a single Equatable value so one
+    /// `.onChange` covers filter / search / sort / suggested-transfer toggles.
+    private struct DisplayInputs: Equatable {
+        var status: StatusFilter
+        var search: String
+        var suggested: Bool
+        var sort: [KeyPathComparator<Transaction>]
+    }
+    private var displayInputs: DisplayInputs {
+        DisplayInputs(status: statusFilter, search: searchText,
+                      suggested: showSuggestedTransfers, sort: sortOrder)
+    }
+
+    /// A linked partner shown only for context (its sibling matched the filter).
+    private func isContext(_ tx: Transaction) -> Bool { displayContextIDs.contains(tx.id) }
+
+    /// Recompute `displayRows` / `displayContextIDs` from the current filter,
+    /// search, sort, and transfer-suggestion state.
+    private func recomputeDisplay() {
+        defer { didLoad = true }
+        // Account-scoped universe, computed once; also drives the pending count.
+        let universe = allTransactions.filter { accountID == nil || $0.account?.id == accountID }
+        pendingCount = universe.reduce(0) { $0 + ($1.status == .pending ? 1 : 0) }
         if showSuggestedTransfers {
             // Ignore account scope / status filter / sort so each suggested
             // pair stays adjacent and ready to select-and-link.
-            return (transferCandidates.flatMap { [$0.outgoing, $0.incoming] }, [])
+            displayRows = transferCandidates.flatMap { [$0.outgoing, $0.incoming] }
+            displayContextIDs = []
+            return
         }
         let terms = searchTerms(searchText)
-        let universe = allTransactions.filter { accountID == nil || $0.account?.id == accountID }
         let (visible, context) = LinkGrouping.expandWithContext(universe) { tx in
             statusFilter.matches(tx) && tx.matches(searchTerms: terms)
         }
         // Sort, then keep each link group's members adjacent under their anchor.
-        let ordered = LinkGrouping.orderedForDisplay(visible.sorted(using: sortOrder))
-        return (ordered, context)
+        displayRows = LinkGrouping.orderedForDisplay(visible.sorted(using: sortOrder))
+        displayContextIDs = context
     }
 
-    private var transactions: [Transaction] { linkedDisplay.rows }
-    private var contextIDs: Set<UUID> { linkedDisplay.context }
-
-    /// A linked partner shown only for context (its sibling matched the filter).
-    private func isContext(_ tx: Transaction) -> Bool { contextIDs.contains(tx.id) }
+    @ViewBuilder
+    private var mainContent: some View {
+        if !didLoad {
+            Color.clear
+        } else if transactions.isEmpty {
+            if searchText.isEmpty {
+                ContentUnavailableView(emptyTitle, systemImage: "tray",
+                                       description: Text(emptyMessage))
+            } else {
+                ContentUnavailableView.search(text: searchText)
+            }
+        } else {
+            table
+        }
+    }
 
     var body: some View {
-        Group {
-            if transactions.isEmpty {
-                if searchText.isEmpty {
-                    ContentUnavailableView(emptyTitle, systemImage: "tray",
-                                           description: Text(emptyMessage))
-                } else {
-                    ContentUnavailableView.search(text: searchText)
-                }
-            } else {
-                table
-            }
-        }
+        mainContent
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showStatusBar { statusBar }
         }
@@ -95,14 +126,16 @@ struct TransactionsView: View {
                 statusFilter = requested
                 router.requestedStatus = nil
             }
-            propagateWorkCategories()
-            recomputeMissingWork()
-            recomputeSuggestions()
-            recomputeTransferCandidates()
+            recomputeDisplay()
+            refreshDerived()
         }
         .onChange(of: selection) { actions.hasSelection = !selection.isEmpty }
-        .onChange(of: allTransactions) { recomputeMissingWork(); recomputeSuggestions(); recomputeTransferCandidates() }
+        .onChange(of: allTransactions) {
+            recomputeDisplay()
+            refreshDerived()
+        }
         .onChange(of: merchants) { recomputeSuggestions() }
+        .onChange(of: displayInputs) { recomputeDisplay() }
         .sheet(isPresented: $showingPalette) {
             CategoryPalette(categories: categories) { assignCategory($0) }
         }
@@ -157,8 +190,10 @@ struct TransactionsView: View {
             TableColumn("Amount", value: \.amount) { tx in amountCell(tx).opacity(dim(tx)) }
                 .width(min: 120, ideal: 140)
             TableColumn("Category", value: \.categorySortKey) { tx in
-                CategoryCell(tx: tx, categories: categories, suggestion: suggestion(for: tx))
-                    .opacity(dim(tx))
+                CategoryCell(tx: tx, categories: categories, suggestion: suggestion(for: tx)) {
+                    recomputeSuggestions(); recomputeDisplay()
+                }
+                .opacity(dim(tx))
             }
             .width(min: 150, ideal: 210, max: 320)
             TableColumn("Work") { tx in workCell(tx).opacity(dim(tx)) }.width(60)
@@ -317,12 +352,10 @@ struct TransactionsView: View {
         }
     }
 
-    /// Pending (unreviewed) transactions in the current account scope.
-    private var pendingCount: Int {
-        allTransactions.filter {
-            (accountID == nil || $0.account?.id == accountID) && $0.status == .pending
-        }.count
-    }
+    /// Pending (unreviewed) count in the current account scope. Cached by
+    /// `recomputeDisplay()` so `segmentLabel` doesn't re-scan the store on every
+    /// toolbar/body rebuild.
+    @State private var pendingCount = 0
 
     /// Segment title; the "To Review" segment carries a live unreviewed count.
     private func segmentLabel(_ filter: StatusFilter) -> String {
@@ -380,6 +413,7 @@ struct TransactionsView: View {
         try? context.save()
         propagateWorkCategories()
         recomputeSuggestions()
+        recomputeDisplay()
     }
 
     private func acceptSuggestions() {
@@ -389,6 +423,7 @@ struct TransactionsView: View {
         try? context.save()
         propagateWorkCategories()
         recomputeSuggestions()
+        recomputeDisplay()
     }
 
     /// After categorizing, let matched expense-account line items inherit the
@@ -402,6 +437,17 @@ struct TransactionsView: View {
     private func recomputeMissingWork() {
         missingWorkIDs = Set(ExpenseReconciler.reconcile(transactions: allTransactions, accounts: accounts)
             .missing.map(\.id))
+    }
+
+    /// Store-wide derived state — work-expense badges + category inheritance,
+    /// category suggestions, and transfer candidates — in a single `reconcile`
+    /// pass (rather than the two it used to take). Runs off the first-paint path.
+    private func refreshDerived() {
+        let result = ExpenseReconciler.reconcile(transactions: allTransactions, accounts: accounts)
+        ExpenseReconciler.inheritCategories(from: result, in: context)
+        missingWorkIDs = Set(result.missing.map(\.id))
+        recomputeSuggestions()
+        recomputeTransferCandidates()
     }
 
     private func toggleWork() {
@@ -436,6 +482,7 @@ struct TransactionsView: View {
         selection.removeAll()
         recomputeTransferCandidates()
         recomputeMissingWork()
+        recomputeDisplay()
     }
 
     private func linkRefund() {
@@ -443,6 +490,7 @@ struct TransactionsView: View {
         selection.removeAll()
         recomputeTransferCandidates()
         recomputeMissingWork()
+        recomputeDisplay()
     }
 
     private func unlinkSelection() {
@@ -453,6 +501,7 @@ struct TransactionsView: View {
         selection.removeAll()
         recomputeTransferCandidates()
         recomputeMissingWork()
+        recomputeDisplay()
     }
 
     /// Dim a linked partner that's only present for context.
@@ -477,6 +526,7 @@ struct TransactionsView: View {
         selection.removeAll()
         try? context.save()
         recomputeMissingWork()
+        recomputeDisplay()
     }
 
     private func wireActions() {
