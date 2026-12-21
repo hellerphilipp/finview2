@@ -29,6 +29,9 @@ struct CategoryCell: View {
     let tx: Transaction
     let categories: [SpendingCategory]
     let suggestion: SpendingCategory?
+    /// Called after the row's category changes, so the ledger can refresh its
+    /// cached display (e.g. re-sort when sorted by the Category column).
+    var onChanged: () -> Void = {}
 
     var body: some View {
         Menu {
@@ -42,7 +45,7 @@ struct CategoryCell: View {
             }
             if tx.category != nil {
                 Divider()
-                Button("Clear") { tx.category = nil; try? context.save() }
+                Button("Clear") { tx.category = nil; try? context.save(); onChanged() }
             }
         } label: {
             label
@@ -72,6 +75,7 @@ struct CategoryCell: View {
         tx.category = category
         AutoTagger.learn(description: tx.descriptionText, category: category, in: context)
         try? context.save()
+        onChanged()
     }
 }
 
