@@ -24,10 +24,18 @@ struct FoundationModelsClassifier: TransactionClassifier {
         var confidence: Double
     }
 
-    static var isAvailable: Bool {
+    static var isAvailable: Bool { status == .available }
+
+    static var status: ModelStatus {
         switch SystemLanguageModel.default.availability {
-        case .available: return true
-        case .unavailable: return false
+        case .available: return .available
+        case .unavailable(let reason):
+            switch reason {
+            case .appleIntelligenceNotEnabled: return .needsAppleIntelligence
+            case .modelNotReady: return .modelNotReady
+            case .deviceNotEligible: return .notEligible
+            @unknown default: return .notEligible
+            }
         }
     }
 
