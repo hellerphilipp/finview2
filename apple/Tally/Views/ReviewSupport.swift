@@ -60,6 +60,10 @@ struct CategoryCell: View {
     private var label: some View {
         if let c = tx.category {
             Label(c.displayPath, systemImage: c.symbolName).foregroundStyle(Color(hex: c.colorHex))
+        } else if let p = tx.proposedCategory {
+            Label("\(p.name)?", systemImage: "sparkles").foregroundStyle(.secondary)
+        } else if let np = tx.proposedNewCategory {
+            Label("\(np.name)? (new)", systemImage: "sparkles").foregroundStyle(.secondary)
         } else if let s = suggestion {
             Label("\(s.name)?", systemImage: "wand.and.stars").foregroundStyle(.secondary)
         } else {

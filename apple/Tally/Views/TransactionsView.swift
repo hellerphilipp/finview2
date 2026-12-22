@@ -22,6 +22,7 @@ struct TransactionsView: View {
     @Query private var merchants: [Merchant]
     @Query private var accounts: [Account]
     @Query(sort: [SortDescriptor(\SpendingCategory.sortOrder)]) private var categories: [SpendingCategory]
+    @Query private var proposedCategories: [ProposedCategory]
 
     @AppStorage("showStatusBar") private var showStatusBar = false
     @State private var statusFilter: StatusFilter = .all
@@ -35,6 +36,8 @@ struct TransactionsView: View {
     @State private var transferCandidates: [TransferMatcher.Candidate] = []
     @State private var showingPalette = false
     @State private var showingImport = false
+    @State private var showingProposedCategories = false
+    @State private var isCategorizing = false
     /// A CSV dropped onto the ledger, handed to the import sheet.
     @State private var importFileURL: URL?
     @State private var isDropTargeted = false
@@ -138,6 +141,9 @@ struct TransactionsView: View {
         .onChange(of: displayInputs) { recomputeDisplay() }
         .sheet(isPresented: $showingPalette) {
             CategoryPalette(categories: categories) { assignCategory($0) }
+        }
+        .sheet(isPresented: $showingProposedCategories) {
+            ProposedCategoriesView()
         }
         .sheet(isPresented: $showingImport, onDismiss: { importFileURL = nil }) {
             NavigationStack {
@@ -344,6 +350,24 @@ struct TransactionsView: View {
                 .disabled(selection.isEmpty)
                 .keyboardShortcut(.return, modifiers: .command)
 
+            if isCategorizing { ProgressView().controlSize(.small) }
+
+            if !proposedCategories.isEmpty {
+                Button { showingProposedCategories = true } label: {
+                    Label("Proposed Categories (\(proposedCategories.count))", systemImage: "sparkles")
+                }
+                .help("Review model-proposed new categories")
+            }
+
+            Menu {
+                Button("Suggest Categories") { suggestCategories() }
+                Button("Accept Suggested") { acceptStagedProposals() }
+                    .disabled(!transactions.contains { $0.proposedCategory != nil })
+            } label: {
+                Label("Categorize", systemImage: "wand.and.stars")
+            }
+            .help("Suggest categories for uncategorized rows, or accept staged suggestions")
+
             Menu {
                 Button("Import Statement…") { importFileURL = nil; showingImport = true }
             } label: {
@@ -424,6 +448,34 @@ struct TransactionsView: View {
         propagateWorkCategories()
         recomputeSuggestions()
         recomputeDisplay()
+    }
+
+    /// Apply staged existing-category proposals for the selected rows (or every
+    /// shown row when nothing is selected).
+    private func acceptStagedProposals() {
+        let sel = selectedTransactions()
+        let targets = (sel.isEmpty ? transactions : sel).filter { $0.proposedCategory != nil }
+        guard !targets.isEmpty else { return }
+        ClassificationService.acceptProposals(for: targets, in: context)
+        propagateWorkCategories()
+        recomputeSuggestions()
+        recomputeDisplay()
+    }
+
+    /// Re-run classification on uncategorized shown rows (or the selection) —
+    /// a manual catch-up for history or when the model was unavailable earlier.
+    private func suggestCategories() {
+        let sel = selectedTransactions()
+        let targets = (sel.isEmpty ? transactions : sel).filter { $0.category == nil }
+        guard !targets.isEmpty else { return }
+        isCategorizing = true
+        let classifier = ClassifierFactory.makeDefault()
+        Task { @MainActor in
+            defer { isCategorizing = false }
+            _ = try? await ClassificationService.propose(for: targets, using: classifier, in: context)
+            recomputeSuggestions()
+            recomputeDisplay()
+        }
     }
 
     /// After categorizing, let matched expense-account line items inherit the
