@@ -123,4 +123,64 @@ enum ClassificationService {
         tx.proposalSource = source
         tx.proposedNewCategory = nil
     }
+
+    // MARK: - Resolution actions (user-driven; these commit to `category`)
+
+    /// Apply a staged existing-category proposal and feed the learning loop.
+    static func acceptProposal(for tx: Transaction, in context: ModelContext) {
+        guard let cat = tx.proposedCategory else { return }
+        tx.category = cat
+        AutoTagger.learn(description: tx.descriptionText, category: cat, in: context)
+        clearProposalFields(tx)
+        try? context.save()
+    }
+
+    static func acceptProposals(for txs: [Transaction], in context: ModelContext) {
+        for tx in txs where tx.proposedCategory != nil {
+            tx.category = tx.proposedCategory
+            if let cat = tx.category { AutoTagger.learn(description: tx.descriptionText, category: cat, in: context) }
+            clearProposalFields(tx)
+        }
+        try? context.save()
+    }
+
+    /// Remove any staged proposal from a transaction without applying it.
+    static func clearProposal(for tx: Transaction, in context: ModelContext) {
+        clearProposalFields(tx)
+        try? context.save()
+    }
+
+    private static func clearProposalFields(_ tx: Transaction) {
+        tx.proposedCategory = nil
+        tx.proposedNewCategory = nil
+        tx.proposalConfidence = 0
+        tx.proposalSource = .none
+    }
+
+    /// Create a real category from a proposal, apply it to the proposal's
+    /// transactions (feeding the learning loop), and delete the proposal.
+    @discardableResult
+    static func createCategory(from proposed: ProposedCategory, in context: ModelContext) -> SpendingCategory {
+        let maxOrder = ((try? context.fetch(FetchDescriptor<SpendingCategory>())) ?? [])
+            .map(\.sortOrder).max() ?? 0
+        let category = SpendingCategory(name: proposed.name, kind: proposed.kind,
+                                        sortOrder: maxOrder + 1, parent: proposed.proposedParent)
+        context.insert(category)
+        for tx in proposed.transactions ?? [] {
+            tx.category = category
+            AutoTagger.learn(description: tx.descriptionText, category: category, in: context)
+            clearProposalFields(tx)
+        }
+        context.delete(proposed)
+        try? context.save()
+        return category
+    }
+
+    /// Reject a proposed new category: unlink its transactions (they become
+    /// unsure) and delete the proposal.
+    static func rejectProposedCategory(_ proposed: ProposedCategory, in context: ModelContext) {
+        for tx in proposed.transactions ?? [] { clearProposalFields(tx) }
+        context.delete(proposed)
+        try? context.save()
+    }
 }
