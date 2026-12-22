@@ -9,17 +9,19 @@ struct FoundationModelsClassifier: TransactionClassifier {
 
     /// Guided-generation shape. Encoded as a struct with a string `decision`
     /// field + plain fields (safer than enums-with-associated-values across the
-    /// current @Generable surface). Mapped to ClassificationDecision below.
+    /// current @Generable surface). Categories are referred to by short codes
+    /// (C0, C1, …) rather than UUIDs, so the model never has to echo a long id
+    /// exactly and each prompt stays small. Mapped to ClassificationDecision below.
     @Generable
     struct FMChoice {
         @Guide(description: "One of: existing, new, unsure")
         var decision: String
-        @Guide(description: "When decision=existing: the exact id of the chosen category from the list, else empty")
-        var existingCategoryID: String
+        @Guide(description: "When decision=existing: the code (like C3) of the chosen category, else empty")
+        var existingCategoryCode: String
         @Guide(description: "When decision=new: a short Title Case category name, else empty")
         var newCategoryName: String
-        @Guide(description: "When decision=new: id of an existing top-level category to nest under, else empty")
-        var newCategoryParentID: String
+        @Guide(description: "When decision=new: the code of an existing top-level category to nest under, else empty")
+        var newCategoryParentCode: String
         @Guide(description: "Confidence from 0.0 to 1.0")
         var confidence: Double
     }
@@ -42,19 +44,22 @@ struct FoundationModelsClassifier: TransactionClassifier {
     func classify(_ items: [ClassificationItem],
                   into categories: [CategoryOption],
                   prompt: PromptTemplate) async throws -> [ClassificationResult] {
-        let validIDs = Set(categories.map(\.id))
-        let topLevelIDs = Set(categories.filter(\.isTopLevel).map(\.id))
-        let catList = categories.map { "\($0.id)\t\($0.path)" }.joined(separator: "\n")
+        // Short codes (C0, C1, …) stand in for UUIDs in the prompt and output.
+        let codeToID = Dictionary(uniqueKeysWithValues: categories.enumerated().map { ("C\($0.offset)", $0.element.id) })
+        let topLevelCodes = Set(categories.enumerated().filter { $0.element.isTopLevel }.map { "C\($0.offset)" })
+        let catList = categories.enumerated()
+            .map { "C\($0.offset)\t\($0.element.path)" }.joined(separator: "\n")
         let examples = prompt.examples.map { "\($0.text) => \($0.category)" }.joined(separator: "\n")
 
         var results: [ClassificationResult] = []
-        // One session; classify items one at a time to keep the schema small and
-        // the output per-item (chunking/cancellation live here).
-        let session = LanguageModelSession(instructions: prompt.instructions)
         for item in items {
             try Task.checkCancellation()
+            // A FRESH session per item: classification is stateless, so reusing
+            // one session would accumulate transcript and blow the 4096-token
+            // context window after a handful of calls (every later call throws).
+            let session = LanguageModelSession(instructions: prompt.instructions)
             let promptText = """
-            Categories (id<TAB>path):
+            Categories (code<TAB>path):
             \(catList)
 
             Examples:
@@ -62,11 +67,11 @@ struct FoundationModelsClassifier: TransactionClassifier {
 
             Transaction: \(item.description)
             Amount: \(item.amount) \(item.currency)
-            Respond with your decision.
+            Respond with your decision, referring to categories by code.
             """
             do {
                 let choice = try await session.respond(to: promptText, generating: FMChoice.self).content
-                results.append(map(choice, item: item, validIDs: validIDs, topLevelIDs: topLevelIDs))
+                results.append(map(choice, item: item, codeToID: codeToID, topLevelCodes: topLevelCodes))
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -78,15 +83,19 @@ struct FoundationModelsClassifier: TransactionClassifier {
     }
 
     private func map(_ c: FMChoice, item: ClassificationItem,
-                     validIDs: Set<String>, topLevelIDs: Set<String>) -> ClassificationResult {
+                     codeToID: [String: String], topLevelCodes: Set<String>) -> ClassificationResult {
         let conf = max(0, min(1, c.confidence))
         switch c.decision.lowercased() {
-        case "existing" where validIDs.contains(c.existingCategoryID):
-            return .init(itemID: item.itemID, decision: .existing(categoryID: c.existingCategoryID), confidence: conf, rationale: nil)
+        case "existing":
+            if let id = codeToID[c.existingCategoryCode.trimmingCharacters(in: .whitespaces)] {
+                return .init(itemID: item.itemID, decision: .existing(categoryID: id), confidence: conf, rationale: nil)
+            }
+            return .init(itemID: item.itemID, decision: .unsure, confidence: conf, rationale: nil)
         case "new" where !c.newCategoryName.trimmingCharacters(in: .whitespaces).isEmpty:
-            let parent = topLevelIDs.contains(c.newCategoryParentID) ? c.newCategoryParentID : nil
+            let parentCode = c.newCategoryParentCode.trimmingCharacters(in: .whitespaces)
+            let parentID = topLevelCodes.contains(parentCode) ? codeToID[parentCode] : nil
             return .init(itemID: item.itemID,
-                         decision: .newCategory(.init(name: c.newCategoryName, kind: "spending", parentID: parent)),
+                         decision: .newCategory(.init(name: c.newCategoryName, kind: "spending", parentID: parentID)),
                          confidence: conf, rationale: nil)
         default:
             return .init(itemID: item.itemID, decision: .unsure, confidence: conf, rationale: nil)
