@@ -18,14 +18,16 @@ enum PromptBuilder {
         If you cannot decide confidently, answer "unsure". Base the decision on \
         the merchant and description; never invent transactions.
         """
+        // Draw examples from any transaction the user has categorized (an
+        // assigned category is a human signal), not only confirmed ones — so the
+        // model leans on your history even before you mark rows confirmed.
         var descriptor = FetchDescriptor<Transaction>(
-            predicate: #Predicate { $0.statusRaw == "confirmed" },
             sortBy: [SortDescriptor(\.date, order: .reverse)])
-        descriptor.fetchLimit = 60
-        let confirmed = (try? context.fetch(descriptor)) ?? []
+        descriptor.fetchLimit = 300
+        let recent = (try? context.fetch(descriptor)) ?? []
         var seen = Set<String>()
         var examples: [PromptExample] = []
-        for tx in confirmed {
+        for tx in recent {
             guard let cat = tx.category else { continue }
             let key = AutoTagger.merchantKey(from: tx.descriptionText)
             guard seen.insert(key).inserted else { continue }
