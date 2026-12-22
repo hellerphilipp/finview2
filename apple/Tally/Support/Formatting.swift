@@ -4,6 +4,16 @@ import SwiftUI
 enum Money {
     /// Format a Decimal as a currency string (e.g. "-42.50 CHF").
     static func string(_ value: Decimal, currency: String) -> String {
+        currencyFormatter(currency).string(from: value as NSDecimalNumber) ?? "\(value) \(currency)"
+    }
+
+    /// One cached formatter per currency (building a NumberFormatter is costly,
+    /// and this runs per table cell). NSCache is thread-safe, and formatting
+    /// with a configured NumberFormatter is too.
+    nonisolated(unsafe) private static let currencyFormatters = NSCache<NSString, NumberFormatter>()
+
+    private static func currencyFormatter(_ currency: String) -> NumberFormatter {
+        if let f = currencyFormatters.object(forKey: currency as NSString) { return f }
         let f = NumberFormatter()
         f.numberStyle = .currency
         f.currencyCode = currency
@@ -11,7 +21,8 @@ enum Money {
         // Keep a space between the currency symbol and a negative amount
         // (e.g. "CHF -111.90" rather than "CHF-111.90").
         f.negativePrefix = f.positivePrefix + f.minusSign
-        return f.string(from: value as NSDecimalNumber) ?? "\(value) \(currency)"
+        currencyFormatters.setObject(f, forKey: currency as NSString)
+        return f
     }
 
     /// The grouped number only, no currency symbol (e.g. "-2'000.00").
