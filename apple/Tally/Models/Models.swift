@@ -27,6 +27,14 @@ enum LinkKind: String, Codable, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+/// Where a staged category proposal came from.
+enum ProposalSource: String, Codable, Sendable {
+    case none = ""
+    case deterministic      // AutoTagger / Merchant memory
+    case model              // on-device LLM
+    case newCategory        // LLM proposed creating a new category
+}
+
 // MARK: - Account
 
 @Model
@@ -92,6 +100,14 @@ final class Transaction {
     /// A synthetic "Starting balance" entry seeding an account's balance.
     var isOpeningBalance: Bool = false
 
+    // MARK: Staged classification proposal (not applied until the user accepts)
+    /// Proposed existing category (set when proposalSource is deterministic/model).
+    @Relationship(deleteRule: .nullify) var proposedCategory: SpendingCategory?
+    var proposalConfidence: Double = 0
+    var proposalSourceRaw: String = ProposalSource.none.rawValue
+    /// Aggregated new-category proposal (set when proposalSource is newCategory).
+    var proposedNewCategory: ProposedCategory?
+
     var account: Account?
     var category: SpendingCategory?
     var merchant: Merchant?
@@ -124,6 +140,14 @@ final class Transaction {
         get { LinkKind(rawValue: linkKindRaw) ?? .transfer }
         set { linkKindRaw = newValue.rawValue }
     }
+
+    var proposalSource: ProposalSource {
+        get { ProposalSource(rawValue: proposalSourceRaw) ?? .none }
+        set { proposalSourceRaw = newValue.rawValue }
+    }
+
+    /// True while a proposal is staged and the transaction is still uncategorized.
+    var hasStagedProposal: Bool { proposalSource != .none && category == nil }
 
     /// Whether this transaction belongs to a link group (transfer or refund).
     var isLinked: Bool { linkGroupID != nil }
@@ -200,6 +224,40 @@ final class Merchant {
         self.canonicalName = canonicalName
         self.patterns = patterns
         self.defaultCategory = defaultCategory
+    }
+}
+
+// MARK: - ProposedCategory (a model-suggested new category, pending the user's OK)
+
+@Model
+final class ProposedCategory {
+    var id: UUID = UUID()
+    var name: String = ""
+    var kindRaw: String = CategoryKind.spending.rawValue
+    var proposedParent: SpendingCategory?
+    var confidence: Double = 0
+    var createdAt: Date = Date.now
+
+    @Relationship(deleteRule: .nullify, inverse: \Transaction.proposedNewCategory)
+    var transactions: [Transaction]?
+
+    init(name: String = "", kind: CategoryKind = .spending,
+         proposedParent: SpendingCategory? = nil, confidence: Double = 0) {
+        self.name = name
+        self.kindRaw = kind.rawValue
+        self.proposedParent = proposedParent
+        self.confidence = confidence
+        self.createdAt = .now
+    }
+
+    var kind: CategoryKind {
+        get { CategoryKind(rawValue: kindRaw) ?? .spending }
+        set { kindRaw = newValue.rawValue }
+    }
+
+    /// "under Food & Drink" or "top-level", for the review UI.
+    var placementLabel: String {
+        proposedParent.map { "under \($0.name)" } ?? "new top-level category"
     }
 }
 

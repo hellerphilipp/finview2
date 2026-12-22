@@ -88,5 +88,44 @@ enum DemoData {
         add(current, "Apotheke (Amavita)", "-18.60", daysAgo: 3, status: .pending)
 
         try? ctx.save()
+        seedProposals(ctx, cat: cat)
+    }
+
+    /// Stage a few classification proposals so the review UI has something to
+    /// show in screenshots: one existing-category suggestion, plus one proposed
+    /// new category ("Pet Supplies") aggregating two pet-shop transactions.
+    @MainActor
+    private static func seedProposals(_ ctx: ModelContext, cat: (String) -> SpendingCategory?) {
+        let amex = (try? ctx.fetch(FetchDescriptor<Account>()))?.first { $0.name == "Sample AMEX" }
+        func pending(_ acc: Account?, _ desc: String, _ amount: String, daysAgo: Int) -> Transaction {
+            let date = Calendar.current.date(byAdding: .day, value: -daysAgo, to: .now)!
+            let tx = Transaction(date: date, descriptionText: desc, rawDescription: desc,
+                                 amount: Decimal(string: amount)!, originalAmount: Decimal(string: amount)!,
+                                 originalCurrency: "CHF", status: .pending)
+            tx.account = acc; tx.importedAt = date
+            ctx.insert(tx)
+            return tx
+        }
+
+        // Existing-category proposal (model is confident it's Dining › Restaurants).
+        let bistro = pending(amex, "Lunch (Osteria Nuova)", "-28.00", daysAgo: 1)
+        if let restaurants = cat("Restaurants") {
+            bistro.proposedCategory = restaurants
+            bistro.proposalConfidence = 0.86
+            bistro.proposalSource = .model
+        }
+
+        // Proposed NEW category aggregating two pet-shop charges.
+        let proposed = ProposedCategory(name: "Pet Supplies", kind: .spending,
+                                        proposedParent: cat("Shopping"), confidence: 0.74)
+        ctx.insert(proposed)
+        for (desc, amt, d) in [("Qualipet (Qualipet)", "-54.90", 4), ("Fressnapf (Fressnapf)", "-22.30", 6)] {
+            let tx = pending(amex, desc, amt, daysAgo: d)
+            tx.proposedNewCategory = proposed
+            tx.proposalSource = .newCategory
+            tx.proposalConfidence = 0.74
+        }
+
+        try? ctx.save()
     }
 }

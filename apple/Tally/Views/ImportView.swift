@@ -28,6 +28,7 @@ struct ImportView: View {
     @State private var classification: ImportService.PreviewResult?
     @State private var errorMessage: String?
     @State private var successMessage: String?
+    @State private var isCategorizing = false
 
     private var selectedAccount: Account? {
         accounts.first { $0.persistentModelID == selectedAccountID }
@@ -89,6 +90,11 @@ struct ImportView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(c.newCount == 0)
                 .keyboardShortcut(.return, modifiers: .command)
+            }
+
+            if isCategorizing {
+                ProgressView().controlSize(.small)
+                Text("Categorizing…").font(.callout).foregroundStyle(.secondary)
             }
         }
         .padding(12)
@@ -214,11 +220,32 @@ struct ImportView: View {
         do {
             let rows = previewRows.map(\.row)
             let batch = try ImportService.commit(rows: rows, to: account, fileName: fileName, in: context)
-            successMessage = "Imported \(batch.rowCount) transaction\(batch.rowCount == 1 ? "" : "s") into \(account.name)."
+            let imported = batch.rowCount
+            successMessage = "Imported \(imported) transaction\(imported == 1 ? "" : "s") into \(account.name)."
             previewRows = []
             classification = nil
             fileName = ""
             loadedCSV = nil
+
+            let newTxs = batch.transactions ?? []
+            guard !newTxs.isEmpty else { return }
+            isCategorizing = true
+            let classifier = ClassifierFactory.makeDefault()
+            Task { @MainActor in
+                defer { isCategorizing = false }
+                do {
+                    let outcome = try await ClassificationService.propose(for: newTxs, using: classifier, in: context)
+                    let proposed = outcome.deterministic + outcome.model
+                    var parts = ["Imported \(imported). Proposed categories for \(proposed)."]
+                    if outcome.newCategories > 0 {
+                        parts.append("\(outcome.newCategories) new-category suggestion\(outcome.newCategories == 1 ? "" : "s") to review.")
+                    }
+                    if let note = ClassifierFactory.status.message { parts.append(note) }
+                    successMessage = parts.joined(separator: " ")
+                } catch {
+                    successMessage = "Imported \(imported). Auto-categorize skipped: \(error.localizedDescription)"
+                }
+            }
         } catch {
             errorMessage = "Import failed: \(error.localizedDescription)"
         }
