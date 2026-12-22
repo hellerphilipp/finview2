@@ -11,6 +11,7 @@ enum Persistence {
         Tag.self,
         ImportProfile.self,
         ImportBatch.self,
+        ProposedCategory.self,
     ])
 
     /// Build the app's model container.
